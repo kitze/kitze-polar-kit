@@ -1,3 +1,9 @@
+<!-- readme-sync:repo:start -->
+# kitze\-polar\-kit
+
+Framework\-agnostic Polar billing core &amp; React pricing components: shared\-org customer sync, entitlement &amp; grace\-period state machine, sandbox\-safe purchase tracking, and PricingGrid/PlanCard/ActiveSubscriptionCard\.
+<!-- readme-sync:repo:end -->
+
 <!-- readme-sync:header:start -->
 <p>
   <a href="https://kitze.io/?ref=kitze%2Fkitze-polar-kit"><img src="https://unavatar.io/x/thekitze" align="left" hspace="12" width="64" height="64" alt="Kitze"></a>
