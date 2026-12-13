@@ -37,6 +37,10 @@ export interface PlanAccessRecord<TPlan extends string = string> {
   checkoutUrl: string | null;
   checkoutExpiresAt: Date | null;
   checkoutPendingAt: Date | null;
+  /** Optional unique reservation token used to correlate checkout recovery and finalization. */
+  checkoutReservationId?: string | null;
+  /** Optional monotonic revision counter incremented on every mutation for optimistic concurrency. */
+  revision?: number;
   syncedAt: Date | null;
   syncFailures: number;
   syncFailedAt: Date | null;
@@ -54,7 +58,8 @@ export interface PlanObservation {
   active: PlanSubscription[];
   /** The stored subscription when not in `active`; `"missing"` on 404. */
   tracked: PlanSubscription | "missing" | null;
-  checkout: PlanCheckout | null;
+  /** Observed checkout, `"missing"` when Polar returned 404 for a stored `checkoutId`, or `null`. */
+  checkout: PlanCheckout | "missing" | null;
 }
 
 export interface PlanTransitionConfig<
@@ -86,6 +91,7 @@ export const createEmptyPlanAccessRecord = <
   checkoutId: null,
   checkoutPendingAt: null,
   checkoutPlan: null,
+  checkoutReservationId: null,
   checkoutUrl: null,
   graceUntil: null,
   nextSyncAt: null,
@@ -93,6 +99,7 @@ export const createEmptyPlanAccessRecord = <
   paidCurrency: null,
   paidUntil: null,
   plan: freePlan,
+  revision: 0,
   subscriptionId: null,
   syncError: null,
   syncFailedAt: null,
@@ -107,13 +114,23 @@ const CHECKOUT_CLEARED: PlanAccessPatch<never> = {
   checkoutId: null,
   checkoutPendingAt: null,
   checkoutPlan: null,
+  checkoutReservationId: null,
   checkoutUrl: null,
 };
 
 type SubscriptionOutcome<TPlan extends string> =
   | { kind: "entitled"; patch: PlanAccessPatch<TPlan> }
   | { kind: "ended"; warning: string | null }
-  | { kind: "keep"; warning: string | null };
+  | {
+      kind: "keep";
+      warning: string | null;
+      pendingSubscriptionId?: string;
+    };
+
+const tierPriority = <TPlan extends string>(
+  plan: string | undefined,
+  tiers: readonly TPlan[]
+): number => (plan ? (tiers as readonly string[]).indexOf(plan) : -1);
 
 const subscriptionOutcome = <
   TPlan extends string,
@@ -126,22 +143,60 @@ const subscriptionOutcome = <
 ): SubscriptionOutcome<TPlan | TFree> => {
   const freePlan = (config.freePlan ?? "free") as TFree;
   const graceMs = config.graceMs ?? DEFAULT_PLAN_GRACE_MS;
-  const { tracked } = observed;
+  const staleMs = config.checkoutStaleMs ?? DEFAULT_CHECKOUT_STALE_MS;
+  const { tracked, checkout } = observed;
+  const checkoutSubId =
+    checkout && checkout !== "missing" ? checkout.subscriptionId : null;
 
   if (tracked === "missing") {
     const warning = "Tracked subscription not found in Polar";
     // Detach only once its paid/grace time has run out; until then keep serving it.
-    const expired =
-      resolveActivePlan(previous, config.tiers, { freePlan, now }) === freePlan;
+    const activePlan = resolveActivePlan(previous, config.tiers, {
+      freePlan,
+      now,
+    });
+    const expired = activePlan === freePlan;
     const entitlement = resolvePlanEntitlement(observed.active, {
       graceMs,
       now,
       products: config.products,
       tiers: config.tiers,
     });
+
     if (entitlement) {
+      // Never prematurely downgrade an unexpired higher tier to a lower active tier
+      // just because the higher-tier subscription temporarily returned 404.
+      if (
+        !expired &&
+        tierPriority(entitlement.plan, config.tiers) <
+          tierPriority(previous?.plan, config.tiers)
+      ) {
+        return { kind: "keep", warning };
+      }
       return { kind: "entitled", patch: entitlement };
     }
+
+    // Distinguish a newly discovered checkout subscription not yet visible in Polar
+    // from an established subscription that vanished after expiry.
+    const isNewlyDiscovered =
+      !previous?.subscriptionId && Boolean(checkoutSubId);
+    const isPendingNewSub =
+      Boolean(previous?.subscriptionId) &&
+      !previous?.paidUntil &&
+      Boolean(previous?.checkoutPendingAt) &&
+      now.getTime() - previous!.checkoutPendingAt!.getTime() < staleMs;
+
+    if (isNewlyDiscovered) {
+      return {
+        kind: "keep",
+        pendingSubscriptionId: checkoutSubId!,
+        warning,
+      };
+    }
+    if (isPendingNewSub) {
+      return { kind: "keep", warning };
+    }
+
     return { kind: expired ? "ended" : "keep", warning };
   }
 
@@ -156,14 +211,32 @@ const subscriptionOutcome = <
     return { kind: "entitled", patch: entitlement };
   }
 
-  const phase = tracked ? subscriptionPhase(tracked, { graceMs, now }) : null;
+  // Inspect the previously tracked subscription whether it came via `tracked` or `active`.
+  const observedTracked =
+    tracked ??
+    (previous?.subscriptionId
+      ? (observed.active.find((item) => item.id === previous.subscriptionId) ??
+        null)
+      : null);
+
+  const phase = observedTracked
+    ? subscriptionPhase(observedTracked, { graceMs, now })
+    : null;
   if (phase?.kind === "ended") {
+    return { kind: "ended", warning: null };
+  }
+  if (
+    observedTracked &&
+    phase?.kind === "entitled" &&
+    observedTracked.cancelAtPeriodEnd &&
+    phase.graceUntil <= now
+  ) {
     return { kind: "ended", warning: null };
   }
 
   const warning =
-    phase?.kind === "unknown" && tracked
-      ? `Unknown subscription status ${tracked.status}`
+    phase?.kind === "unknown" && observedTracked
+      ? `Unknown subscription status ${observedTracked.status}`
       : null;
   return { kind: "keep", warning };
 };
@@ -176,7 +249,7 @@ const subscriptionOutcome = <
  */
 const checkoutPatch = <TPlan extends string>(
   previous: PlanAccessRecord<TPlan> | null,
-  checkout: PlanCheckout | null,
+  checkout: PlanCheckout | "missing" | null,
   outcome: SubscriptionOutcome<TPlan>,
   now: Date,
   reservationTtlMs: number,
@@ -184,6 +257,30 @@ const checkoutPatch = <TPlan extends string>(
 ): PlanAccessPatch<TPlan> => {
   if (outcome.kind !== "keep") {
     return CHECKOUT_CLEARED;
+  }
+  if (outcome.pendingSubscriptionId) {
+    // Paid checkout whose subscription returned 404 on first read: retain the
+    // subscription ID and pending timestamp (without a reusable URL) for bounded retry.
+    return {
+      checkoutExpiresAt: null,
+      checkoutId: null,
+      checkoutPendingAt: previous?.checkoutPendingAt ?? now,
+      checkoutPlan: null,
+      checkoutReservationId: null,
+      checkoutUrl: null,
+      subscriptionId: outcome.pendingSubscriptionId,
+    };
+  }
+  if (checkout === "missing") {
+    const reference =
+      previous?.checkoutExpiresAt ?? previous?.checkoutPendingAt ?? null;
+    const deadlineMs = previous?.checkoutExpiresAt ? staleMs : reservationTtlMs;
+    const expired =
+      !reference || reference.getTime() < now.getTime() - deadlineMs;
+    if (expired) {
+      return CHECKOUT_CLEARED;
+    }
+    return { checkoutUrl: null };
   }
   if (!checkout) {
     const reservedAt = previous?.checkoutId
@@ -201,10 +298,12 @@ const checkoutPatch = <TPlan extends string>(
   if (stale || checkout.status === "expired" || checkout.status === "failed") {
     return CHECKOUT_CLEARED;
   }
+  // Only explicitly open checkouts have a reusable checkout URL; confirmed/succeeded
+  // checkouts awaiting subscription creation stay tracked without a reusable URL.
   return {
     checkoutExpiresAt: checkout.expiresAt,
     checkoutId: checkout.id,
-    checkoutUrl: checkout.url,
+    checkoutUrl: checkout.status === "open" ? checkout.url : null,
   };
 };
 
@@ -240,6 +339,7 @@ export const nextPlanAccess = <
 
   const patch: PlanAccessPatch<TPlan | TFree> = {
     nextSyncAt: new Date(now.getTime() + syncIntervalMs),
+    revision: (previous?.revision ?? 0) + 1,
     syncError: outcome.kind === "entitled" ? null : outcome.warning,
     syncFailedAt: null,
     syncFailures: 0,

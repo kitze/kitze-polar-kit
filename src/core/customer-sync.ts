@@ -39,6 +39,29 @@ export interface PolarLogger {
   error?: (...args: unknown[]) => void;
 }
 
+/**
+ * Invoke a custom logger method without ever allowing logging failures
+ * (synchronous throws or returned rejected promises) to disrupt callers.
+ */
+export const safePolarLog = (
+  logger: PolarLogger | null | undefined,
+  level: "warn" | "error",
+  ...args: unknown[]
+): void => {
+  const fn = logger?.[level];
+  if (typeof fn !== "function") {
+    return;
+  }
+  try {
+    const result: unknown = fn.apply(logger, args);
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void Promise.resolve(result).catch(() => {});
+    }
+  } catch {
+    // Logging must never break billing or analytics error-isolation guarantees.
+  }
+};
+
 export interface SyncPolarCustomerOptions {
   client: PolarCustomerClient | null | undefined;
   /** Set false to disable customer sync without removing call sites (default: true). */
@@ -64,20 +87,16 @@ export type SyncPolarCustomerResult =
       existingExternalId: string;
       requestedExternalId: string;
     }
+  | {
+      status: "ambiguous";
+      customerIds: string[];
+      requestedExternalId: string;
+    }
   | { status: "error"; error: unknown };
 
 /**
  * Link a freshly created user to a Polar customer without ever blocking sign-up
  * or hijacking another app's customer in a shared Polar organization.
- *
- * Behavior:
- * - If no customer exists for the email: creates one with `externalId`.
- * - If a customer exists with the same `externalId`: no-op (`already_linked`).
- * - If a customer exists with a different `externalId`: warns and leaves it
- *   untouched (`conflict`) instead of force-overwriting another app's user ID.
- * - If a customer exists with no `externalId`: links it (`linked_existing`).
- * - If Polar throws: logs and returns `{ status: "error" }` so sign-up continues
- *   (unless `throwOnError: true` is explicitly passed).
  */
 export const syncPolarCustomer = async (
   user: SyncPolarCustomerUser,
@@ -92,15 +111,16 @@ export const syncPolarCustomer = async (
   }
 
   const logger = options.logger ?? console;
-  const externalId = options.formatExternalId
-    ? options.formatExternalId(user.id)
-    : formatPolarExternalId(user.id, options.namespace);
 
   try {
-    const { result } = await client.customers.list({ email: user.email });
-    const [existing] = result.items;
+    const externalId = options.formatExternalId
+      ? options.formatExternalId(user.id)
+      : formatPolarExternalId(user.id, options.namespace);
 
-    if (!existing) {
+    const { result } = await client.customers.list({ email: user.email });
+    const items = result.items;
+
+    if (items.length === 0) {
       await client.customers.create({
         email: user.email,
         externalId,
@@ -109,8 +129,34 @@ export const syncPolarCustomer = async (
       return { externalId, status: "created" };
     }
 
+    const exactMatch = items.find((item) => item.externalId === externalId);
+    if (exactMatch) {
+      return {
+        customerId: exactMatch.id,
+        externalId,
+        status: "already_linked",
+      };
+    }
+
+    if (items.length > 1) {
+      const customerIds = items.map((item) => item.id);
+      safePolarLog(
+        logger,
+        "warn",
+        `[polar] multiple customers (${customerIds.join(", ")}) matched ${user.email} without exact external id ${externalId}; leaving untouched.`
+      );
+      return {
+        customerIds,
+        requestedExternalId: externalId,
+        status: "ambiguous",
+      };
+    }
+
+    const existing = items[0]!;
     if (existing.externalId && existing.externalId !== externalId) {
-      logger.warn?.(
+      safePolarLog(
+        logger,
+        "warn",
         `[polar] customer ${existing.id} for ${user.email} already belongs to external id ${existing.externalId}; not relinking to ${externalId}.`
       );
       return {
@@ -121,25 +167,19 @@ export const syncPolarCustomer = async (
       };
     }
 
-    if (!existing.externalId) {
-      await client.customers.update({
-        customerUpdate: { externalId },
-        id: existing.id,
-      });
-      return {
-        customerId: existing.id,
-        externalId,
-        status: "linked_existing",
-      };
-    }
-
+    await client.customers.update({
+      customerUpdate: { externalId },
+      id: existing.id,
+    });
     return {
       customerId: existing.id,
       externalId,
-      status: "already_linked",
+      status: "linked_existing",
     };
   } catch (error) {
-    logger.error?.(
+    safePolarLog(
+      logger,
+      "error",
       `[polar] customer sync failed for ${user.email}; sign-up continues.`,
       error
     );

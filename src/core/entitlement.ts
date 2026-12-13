@@ -117,6 +117,28 @@ export interface ResolvePlanEntitlementOptions<TPlan extends string> {
   graceMs?: number;
 }
 
+const isBetterEntitlementMatch = <TPlan extends string>(
+  candidate: PlanEntitlementMatch<TPlan>,
+  current: PlanEntitlementMatch<TPlan>,
+  now: Date
+): boolean => {
+  const candidatePaid = candidate.paidUntil.getTime() > now.getTime();
+  const currentPaid = current.paidUntil.getTime() > now.getTime();
+  if (candidatePaid !== currentPaid) {
+    return candidatePaid;
+  }
+  const paidDiff = candidate.paidUntil.getTime() - current.paidUntil.getTime();
+  if (paidDiff !== 0) {
+    return paidDiff > 0;
+  }
+  const graceDiff =
+    candidate.graceUntil.getTime() - current.graceUntil.getTime();
+  if (graceDiff !== 0) {
+    return graceDiff > 0;
+  }
+  return candidate.subscriptionId.localeCompare(current.subscriptionId) < 0;
+};
+
 /**
  * Resolve the highest entitled paid tier among observed Polar subscriptions.
  * `tiers` must be ordered lowest-to-highest so upgrades always win during
@@ -142,13 +164,14 @@ export const resolvePlanEntitlement = <TPlan extends string>(
     if (!productId) {
       continue;
     }
+    let best: PlanEntitlementMatch<TPlan> | null = null;
     for (const subscription of subscriptions) {
       if (subscription.productId !== productId) {
         continue;
       }
       const phase = subscriptionPhase(subscription, { graceMs, now });
       if (phase.kind === "entitled" && phase.graceUntil > now) {
-        return {
+        const candidate: PlanEntitlementMatch<TPlan> = {
           graceUntil: phase.graceUntil,
           paidAmount: subscription.amount ?? null,
           paidCurrency: subscription.currency ?? null,
@@ -156,7 +179,13 @@ export const resolvePlanEntitlement = <TPlan extends string>(
           plan,
           subscriptionId: subscription.id,
         };
+        if (!best || isBetterEntitlementMatch(candidate, best, now)) {
+          best = candidate;
+        }
       }
+    }
+    if (best) {
+      return best;
     }
   }
 

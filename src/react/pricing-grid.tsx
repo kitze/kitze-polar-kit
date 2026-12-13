@@ -93,6 +93,44 @@ export interface PricingGridProps {
   extraCheckIcon?: ReactNode;
 }
 
+const inferPlanFamily = (plan: PaymentPlan): string => {
+  if (plan.family) {
+    return plan.family;
+  }
+  const strippedSlug = plan.slug
+    .toLowerCase()
+    .replace(/(?:[-_](?:monthly|annual|yearly|month|year))$/u, "");
+  if (strippedSlug !== plan.slug.toLowerCase() && strippedSlug.length > 0) {
+    return strippedSlug;
+  }
+  return plan.name.trim().toLowerCase();
+};
+
+const planCurrency = (plan: PaymentPlan): string =>
+  (plan.currency ?? "USD").toUpperCase();
+
+const computeSavingsForAnnualPlan = (
+  annualPlan: PaymentPlan,
+  allPlans: readonly PaymentPlan[]
+): number => {
+  const family = inferPlanFamily(annualPlan);
+  const currency = planCurrency(annualPlan);
+  const matchingMonthly = allPlans.filter(
+    (candidate) =>
+      candidate.type === PlanType.Subscription &&
+      candidate.interval === SubscriptionInterval.Monthly &&
+      planCurrency(candidate) === currency &&
+      inferPlanFamily(candidate) === family
+  );
+  if (matchingMonthly.length !== 1) {
+    return 0;
+  }
+  return calculateAnnualSavingsPercent(
+    matchingMonthly[0]!.priceAmount,
+    annualPlan.priceAmount
+  );
+};
+
 export const PricingGrid = ({
   plans,
   defaultFeatures = [],
@@ -121,35 +159,75 @@ export const PricingGrid = ({
   checkIcon,
   extraCheckIcon,
 }: PricingGridProps) => {
-  const monthlyPlan = plans.find(
+  const hasMonthlyPlan = plans.some(
     (plan) =>
       plan.type === PlanType.Subscription &&
       plan.interval === SubscriptionInterval.Monthly
   );
-  const annualPlan = plans.find(
+  const hasAnnualPlan = plans.some(
     (plan) =>
       plan.type === PlanType.Subscription &&
       plan.interval === SubscriptionInterval.Annual
   );
   const hasLifetimePlan = plans.some((plan) => plan.type === PlanType.OneTime);
 
-  const computedSavings =
+  const savingsBySlug = new Map<string, number>();
+  for (const plan of plans) {
+    if (
+      plan.type === PlanType.Subscription &&
+      plan.interval === SubscriptionInterval.Annual
+    ) {
+      const value =
+        savingsPercent ?? computeSavingsForAnnualPlan(plan, plans);
+      savingsBySlug.set(plan.slug, value);
+    }
+  }
+
+  const toggleSavingsPercent =
     savingsPercent ??
-    (monthlyPlan && annualPlan
-      ? calculateAnnualSavingsPercent(
-          monthlyPlan.priceAmount,
-          annualPlan.priceAmount
-        )
-      : 0);
+    Array.from(savingsBySlug.values()).reduce(
+      (max, value) => (value > max ? value : max),
+      0
+    );
+
+  const availableIntervals: BillingIntervalChoice[] = [];
+  if (hasMonthlyPlan) {
+    availableIntervals.push(SubscriptionInterval.Monthly);
+  }
+  if (hasAnnualPlan) {
+    availableIntervals.push(SubscriptionInterval.Annual);
+  }
+  if (toggleMode === "select" && hasLifetimePlan) {
+    availableIntervals.push("lifetime");
+  } else if (
+    !hasMonthlyPlan &&
+    !hasAnnualPlan &&
+    hasLifetimePlan
+  ) {
+    availableIntervals.push("lifetime");
+  }
+
+  const bestAvailableInterval: BillingIntervalChoice = hasAnnualPlan
+    ? SubscriptionInterval.Annual
+    : hasMonthlyPlan
+      ? SubscriptionInterval.Monthly
+      : hasLifetimePlan
+        ? "lifetime"
+        : SubscriptionInterval.Annual;
 
   const initialInterval: BillingIntervalChoice =
-    defaultInterval ??
-    (annualPlan ? SubscriptionInterval.Annual : SubscriptionInterval.Monthly);
+    defaultInterval ?? bestAvailableInterval;
 
   const [uncontrolledInterval, setUncontrolledInterval] =
     useState<BillingIntervalChoice>(initialInterval);
 
-  const activeInterval = controlledInterval ?? uncontrolledInterval;
+  const effectiveUncontrolledInterval =
+    availableIntervals.length > 0 &&
+    !availableIntervals.includes(uncontrolledInterval)
+      ? bestAvailableInterval
+      : uncontrolledInterval;
+
+  const activeInterval = controlledInterval ?? effectiveUncontrolledInterval;
   const handleIntervalChange = (next: BillingIntervalChoice) => {
     if (controlledInterval === undefined) {
       setUncontrolledInterval(next);
@@ -172,8 +250,12 @@ export const PricingGrid = ({
   const resolvedToggleOptions =
     intervalOptions ??
     createBillingIntervalOptions({
-      includeLifetime: toggleMode === "select" && hasLifetimePlan,
-      savingsPercent: computedSavings,
+      includeAnnual: hasAnnualPlan,
+      includeLifetime:
+        (toggleMode === "select" && hasLifetimePlan) ||
+        (!hasMonthlyPlan && !hasAnnualPlan && hasLifetimePlan),
+      includeMonthly: hasMonthlyPlan,
+      savingsPercent: toggleSavingsPercent,
     });
 
   return (
@@ -189,7 +271,7 @@ export const PricingGrid = ({
             classNames={classNames?.toggle}
             onChange={handleIntervalChange}
             options={resolvedToggleOptions}
-            savingsPercent={computedSavings}
+            savingsPercent={toggleSavingsPercent}
             value={activeInterval}
           />
         </div>
@@ -256,7 +338,10 @@ export const PricingGrid = ({
             renderAction: renderAction
               ? (actionProps) => renderAction(plan, actionProps)
               : undefined,
-            savings: isAnnual && computedSavings > 0 ? computedSavings : undefined,
+            savings:
+              isAnnual && (savingsBySlug.get(plan.slug) ?? 0) > 0
+                ? savingsBySlug.get(plan.slug)
+                : undefined,
           };
 
           return (

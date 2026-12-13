@@ -1,4 +1,6 @@
+import { safePolarLog } from "./customer-sync.js";
 import type { PolarLogger } from "./customer-sync.js";
+import { minorUnitsToMajor } from "./plans.js";
 import { sha256Hex } from "./sha256.js";
 
 export type PolarMetadata = Readonly<
@@ -58,9 +60,10 @@ export interface CheckoutStartedInput {
 export const buildCheckoutStartedConversion = (
   input: CheckoutStartedInput
 ): ConversionEvent<CheckoutStartedProperties> => {
+  const currency = (input.currency ?? "USD").toUpperCase();
   const price =
     input.priceCents !== undefined
-      ? input.priceCents / 100
+      ? minorUnitsToMajor(input.priceCents, currency)
       : (input.priceAmount ?? 0);
 
   return {
@@ -70,7 +73,7 @@ export const buildCheckoutStartedConversion = (
       // Funnels join server events to the browser by device, not just by person.
       $device_id: input.deviceId,
       checkout_id: input.checkoutId,
-      currency: (input.currency ?? "USD").toUpperCase(),
+      currency,
       is_test: input.isTest,
       plan: input.plan,
       price,
@@ -188,6 +191,7 @@ export const buildPurchaseCompletedConversion = (
     ? options.normalizePlan(rawPlan)
     : rawPlan || "free";
 
+  const currency = order.currency.toUpperCase();
   return {
     event: "purchase_completed",
     id: order.id,
@@ -196,13 +200,13 @@ export const buildPurchaseCompletedConversion = (
       $device_id: metadataString(order.metadata, deviceIdKey) ?? distinctId,
       billing_reason: order.billingReason,
       checkout_id: order.checkoutId ?? "",
-      currency: order.currency.toUpperCase(),
+      currency,
       is_test: options.isTest,
       order_id: order.id,
       plan,
       product_id: order.productId ?? "",
       provider: options.provider ?? "polar",
-      revenue: order.netAmount / 100,
+      revenue: minorUnitsToMajor(order.netAmount, currency),
       synthetic: metadataString(order.metadata, "synthetic") === "true",
       tier: plan,
     },
@@ -233,10 +237,10 @@ export const buildConversionPayload = (
 ): PostHogConversionPayload => ({
   event: conversion.event,
   properties: {
+    ...conversion.properties,
     $insert_id: deterministicInsertId(conversion.event, conversion.id),
     ...(options.app ? { app: options.app } : {}),
     distinct_id: conversion.userId,
-    ...conversion.properties,
   },
 });
 
@@ -312,7 +316,9 @@ export const sendPostHogConversion = async (
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      logger.error?.(
+      safePolarLog(
+        logger,
+        "error",
         "[polar-kit] PostHog conversion delivery failed",
         response.status
       );
@@ -320,7 +326,12 @@ export const sendPostHogConversion = async (
     }
     return true;
   } catch (error) {
-    logger.error?.("[polar-kit] PostHog conversion delivery failed", error);
+    safePolarLog(
+      logger,
+      "error",
+      "[polar-kit] PostHog conversion delivery failed",
+      error
+    );
     return false;
   }
 };

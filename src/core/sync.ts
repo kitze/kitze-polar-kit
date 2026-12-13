@@ -1,3 +1,4 @@
+import { safePolarLog } from "./customer-sync.js";
 import type { PolarLogger } from "./customer-sync.js";
 import { resolveActivePlan } from "./entitlement.js";
 import { isCheckoutRejectedError } from "./gateway.js";
@@ -59,6 +60,19 @@ export const computeSyncBackoffMs = (
   return Math.min(maxBackoffMs, baseIntervalMs * 2 ** (clamped - 1));
 };
 
+const isAbortError = (error: unknown, signal?: AbortSignal): boolean => {
+  if (signal?.aborted) {
+    return true;
+  }
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return true;
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return true;
+  }
+  return false;
+};
+
 /**
  * Read Polar's current view of a user's subscriptions and in-flight checkout.
  * Always called outside any DB lock/transaction.
@@ -66,43 +80,67 @@ export const computeSyncBackoffMs = (
 export const observePlan = async <TPlan extends string>(
   gateway: PolarPlanGateway,
   userId: string,
-  previous: PlanAccessRecord<TPlan> | null
+  previous: PlanAccessRecord<TPlan> | null,
+  signal?: AbortSignal
 ): Promise<PlanObservation> => {
-  const active = await gateway.activeSubscriptions(userId);
+  const active = await gateway.activeSubscriptions(userId, signal);
   let checkout: PlanObservation["checkout"] = null;
   if (previous?.checkoutId) {
-    checkout = await gateway.checkout(previous.checkoutId);
+    const found = await gateway.checkout(previous.checkoutId, signal);
+    checkout = found ?? "missing";
   } else if (previous?.checkoutPendingAt) {
     checkout = await gateway.recoverCheckout(
       userId,
-      previous.checkoutPendingAt
+      previous.checkoutPendingAt,
+      {
+        reservationId: previous.checkoutReservationId ?? undefined,
+        signal,
+      }
     );
   }
   // A paid checkout's subscription is tracked even before it turns active.
-  const trackedId = previous?.subscriptionId ?? checkout?.subscriptionId;
+  const checkoutSubId =
+    checkout && checkout !== "missing" ? checkout.subscriptionId : null;
+  const trackedId = previous?.subscriptionId ?? checkoutSubId;
   let tracked: PlanObservation["tracked"] = null;
   if (trackedId && !active.some((item) => item.id === trackedId)) {
-    tracked = (await gateway.subscription(trackedId)) ?? "missing";
+    tracked = (await gateway.subscription(trackedId, signal)) ?? "missing";
   }
   return { active, checkout, tracked };
 };
 
-// The Polar reads were based on these fields; if a concurrent checkout or
-// sync changed them, the observation no longer applies to the row.
+// Compare full row revision & observation basis so a concurrent renewal or
+// checkout mutation cannot be overwritten by an older observation.
 const sameBasis = <TPlan extends string>(
   a: PlanAccessRecord<TPlan> | null,
   b: PlanAccessRecord<TPlan> | null
-): boolean =>
-  a?.subscriptionId === b?.subscriptionId &&
-  a?.checkoutId === b?.checkoutId &&
-  a?.checkoutPendingAt?.getTime() === b?.checkoutPendingAt?.getTime();
+): boolean => {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return (
+    (a.revision ?? 0) === (b.revision ?? 0) &&
+    a.plan === b.plan &&
+    a.subscriptionId === b.subscriptionId &&
+    a.checkoutId === b.checkoutId &&
+    a.checkoutReservationId === b.checkoutReservationId &&
+    a.checkoutPendingAt?.getTime() === b.checkoutPendingAt?.getTime() &&
+    a.paidUntil?.getTime() === b.paidUntil?.getTime() &&
+    a.graceUntil?.getTime() === b.graceUntil?.getTime() &&
+    a.paidAmount === b.paidAmount &&
+    a.paidCurrency === b.paidCurrency &&
+    a.syncedAt?.getTime() === b.syncedAt?.getTime()
+  );
+};
 
-export interface RecordSyncFailureOptions {
+export interface RecordSyncFailureOptions<TPlan extends string = string> {
   now?: Date;
   baseIntervalMs?: number;
   maxBackoffMs?: number;
   maxErrorLength?: number;
   logger?: PolarLogger;
+  /** Optional snapshot observed before the failed read; skips writing if a newer revision committed. */
+  expectedRecord?: PlanAccessRecord<TPlan> | null;
 }
 
 /**
@@ -113,7 +151,7 @@ export const recordPlanSyncFailure = async <TPlan extends string>(
   store: PlanAccessStore<TPlan>,
   userId: string,
   message: string,
-  options: RecordSyncFailureOptions = {}
+  options: RecordSyncFailureOptions<TPlan> = {}
 ): Promise<void> => {
   const now = options.now ?? new Date();
   const maxErrorLength = options.maxErrorLength ?? 300;
@@ -125,6 +163,12 @@ export const recordPlanSyncFailure = async <TPlan extends string>(
       if (!existing) {
         return;
       }
+      if (
+        options.expectedRecord !== undefined &&
+        !sameBasis(options.expectedRecord, existing)
+      ) {
+        return;
+      }
       const nextFailures = existing.syncFailures + 1;
       const delay = computeSyncBackoffMs(nextFailures, {
         baseIntervalMs: options.baseIntervalMs,
@@ -132,13 +176,20 @@ export const recordPlanSyncFailure = async <TPlan extends string>(
       });
       await tx.update(userId, {
         nextSyncAt: new Date(now.getTime() + delay),
+        revision: (existing.revision ?? 0) + 1,
         syncError: message.slice(0, maxErrorLength),
         syncFailedAt: now,
         syncFailures: nextFailures,
       });
     });
   } catch (error) {
-    logger.error?.("[polar-plan-sync] could not record failure", userId, error);
+    safePolarLog(
+      logger,
+      "error",
+      "[polar-plan-sync] could not record failure",
+      userId,
+      error
+    );
   }
 };
 
@@ -153,6 +204,7 @@ export interface SyncUserPlanDependencies<
   maxAttempts?: number;
   maxBackoffMs?: number;
   logger?: PolarLogger;
+  signal?: AbortSignal;
 }
 
 /**
@@ -167,7 +219,7 @@ export const syncUserPlan = async <
   userId: string,
   dependencies: SyncUserPlanDependencies<TPlan, TFree>
 ): Promise<{ applied: boolean }> => {
-  const { gateway, store, config } = dependencies;
+  const { gateway, store, config, signal } = dependencies;
   if (!gateway) {
     return { applied: false };
   }
@@ -176,19 +228,30 @@ export const syncUserPlan = async <
   const maxAttempts = dependencies.maxAttempts ?? 3;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      return { applied: false };
+    }
     const previous = await store.findByUserId(userId);
     let observed: PlanObservation;
     try {
-      observed = await observePlan(gateway, userId, previous);
+      observed = await observePlan(gateway, userId, previous, signal);
     } catch (error) {
+      if (isAbortError(error, signal)) {
+        return { applied: false };
+      }
       const message = error instanceof Error ? error.message : String(error);
       await recordPlanSyncFailure(store, userId, message, {
         baseIntervalMs: config.syncIntervalMs,
+        expectedRecord: previous,
         logger: dependencies.logger,
         maxBackoffMs: dependencies.maxBackoffMs,
         now: now(),
       });
       throw error;
+    }
+
+    if (signal?.aborted) {
+      return { applied: false };
     }
 
     const applied = await store.withUserLock(userId, async (tx) => {
@@ -220,7 +283,7 @@ export interface RefreshDuePlansOptions<
   userIds?: readonly string[];
   limit?: number;
   concurrency?: number;
-  /** Stop starting new syncs after this duration so the caller's timeout holds. */
+  /** Stop starting new syncs and abort in-flight requests after this duration. */
   budgetMs?: number;
 }
 
@@ -247,6 +310,7 @@ export const refreshDuePlans = async <
     budgetMs = 25_000,
     logger = console,
     store,
+    signal: callerSignal,
   } = options;
   const now = options.now ?? (() => new Date());
   const started = now().getTime();
@@ -262,28 +326,74 @@ export const refreshDuePlans = async <
     );
   }
 
+  const budgetController = new AbortController();
+  const onCallerAbort = () => budgetController.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) {
+    onCallerAbort();
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  if (Number.isFinite(budgetMs) && budgetMs > 0) {
+    budgetTimer = setTimeout(() => {
+      budgetController.abort(
+        new DOMException("Refresh budget exceeded", "AbortError")
+      );
+    }, budgetMs);
+  }
+
   const result: RefreshDuePlansResult = { deferred: 0, failed: 0, synced: 0 };
   let next = 0;
 
   const worker = async () => {
-    while (next < accounts.length && now().getTime() - started < budgetMs) {
+    while (
+      next < accounts.length &&
+      !budgetController.signal.aborted &&
+      now().getTime() - started < budgetMs
+    ) {
       const userId = accounts[next];
       next += 1;
       if (!userId) {
         return;
       }
       try {
-        await syncUserPlan(userId, options);
-        result.synced += 1;
+        const { applied } = await syncUserPlan(userId, {
+          ...options,
+          signal: budgetController.signal,
+        });
+        if (applied) {
+          result.synced += 1;
+        }
       } catch (error) {
+        if (isAbortError(error, budgetController.signal)) {
+          return;
+        }
         result.failed += 1;
-        logger.error?.("[polar-plan-sync] user sync failed", userId, error);
+        safePolarLog(
+          logger,
+          "error",
+          "[polar-plan-sync] user sync failed",
+          userId,
+          error
+        );
       }
     }
   };
 
-  const workerCount = Math.max(1, Math.min(concurrency, accounts.length || 1));
-  await Promise.all(Array.from({ length: workerCount }, worker));
+  try {
+    const workerCount = Math.max(
+      1,
+      Math.min(concurrency, accounts.length || 1)
+    );
+    await Promise.all(Array.from({ length: workerCount }, worker));
+  } finally {
+    if (budgetTimer !== undefined) {
+      clearTimeout(budgetTimer);
+    }
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  }
+
   result.deferred = accounts.length - result.synced - result.failed;
   return result;
 };
@@ -294,6 +404,11 @@ export interface CreatedCheckoutSession {
   expiresAt: Date;
 }
 
+export interface ReservePlanCheckoutContext {
+  /** Unique reservation token persisted on the row; attach as `metadata.reservationId` when creating the Polar checkout. */
+  reservationId: string;
+}
+
 export interface ReservePlanCheckoutOptions<
   TPlan extends string,
   TFree extends string = "free",
@@ -301,7 +416,9 @@ export interface ReservePlanCheckoutOptions<
   store: PlanAccessStore<TPlan | TFree>;
   tiers: readonly TPlan[];
   freePlan?: TFree;
-  create: () => Promise<CreatedCheckoutSession>;
+  create: (
+    context: ReservePlanCheckoutContext
+  ) => Promise<CreatedCheckoutSession>;
   isRejected?: (error: unknown) => boolean;
   now?: () => Date;
 }
@@ -312,15 +429,28 @@ export interface ReservePlanCheckoutResult {
   reused: boolean;
 }
 
+let reservationCounter = 0;
+
+const generateReservationId = (): string => {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return globalThis.crypto.randomUUID();
+  }
+  reservationCounter += 1;
+  return `res_${Date.now().toString(36)}_${reservationCounter}`;
+};
+
 /**
  * Concurrency-safe checkout reservation that prevents duplicate subscriptions:
  * 1. Serializes per user via `store.withUserLock`.
  * 2. Rejects users who already have a subscription or active paid/grace plan.
  * 3. Reuses an open unexpired checkout for the same plan (or rejects if another
  *    plan already has an open checkout).
- * 4. Persists `checkoutPendingAt` BEFORE calling Polar; deterministic 4xx
- *    rejections release the reservation, while ambiguous network/5xx errors
- *    keep it locked until sync recovers or the reservation TTL elapses.
+ * 4. Persists `checkoutPendingAt` and a unique `checkoutReservationId` BEFORE
+ *    calling Polar; both success finalization and deterministic 4xx release
+ *    re-acquire `store.withUserLock` and verify reservation ownership.
  */
 export const reservePlanCheckout = async <
   TPlan extends string,
@@ -338,6 +468,8 @@ export const reservePlanCheckout = async <
     isRejected = isCheckoutRejectedError,
     now = () => new Date(),
   } = options;
+
+  const reservationId = generateReservationId();
 
   const existing = await store.withUserLock(userId, async (tx) => {
     const currentNow = now();
@@ -376,6 +508,8 @@ export const reservePlanCheckout = async <
     await tx.upsert(userId, {
       checkoutPendingAt: currentNow,
       checkoutPlan: plan,
+      checkoutReservationId: reservationId,
+      revision: (access?.revision ?? 0) + 1,
     });
     return null;
   });
@@ -386,12 +520,25 @@ export const reservePlanCheckout = async <
 
   let checkout: CreatedCheckoutSession;
   try {
-    checkout = await create();
+    checkout = await create({ reservationId });
   } catch (error) {
     if (isRejected(error)) {
-      await store.update(userId, {
-        checkoutPendingAt: null,
-        checkoutPlan: null,
+      await store.withUserLock(userId, async (tx) => {
+        const current = await tx.findByUserId(userId);
+        if (
+          !current ||
+          current.checkoutReservationId !== reservationId ||
+          current.checkoutId !== null ||
+          current.subscriptionId !== null
+        ) {
+          return;
+        }
+        await tx.update(userId, {
+          checkoutPendingAt: null,
+          checkoutPlan: null,
+          checkoutReservationId: null,
+          revision: (current.revision ?? 0) + 1,
+        });
       });
       throw new Error("Checkout was rejected. Please try again.");
     }
@@ -400,10 +547,17 @@ export const reservePlanCheckout = async <
     );
   }
 
-  await store.update(userId, {
-    checkoutExpiresAt: checkout.expiresAt,
-    checkoutId: checkout.id,
-    checkoutUrl: checkout.url,
+  await store.withUserLock(userId, async (tx) => {
+    const current = await tx.findByUserId(userId);
+    if (!current || current.checkoutReservationId !== reservationId) {
+      return;
+    }
+    await tx.update(userId, {
+      checkoutExpiresAt: checkout.expiresAt,
+      checkoutId: checkout.id,
+      checkoutUrl: checkout.url,
+      revision: (current.revision ?? 0) + 1,
+    });
   });
 
   return {
@@ -416,7 +570,10 @@ export const reservePlanCheckout = async <
 export interface InMemoryPlanAccessStore<TPlan extends string = string>
   extends PlanAccessStore<TPlan> {
   readonly rows: Map<string, PlanAccessRecord<TPlan>>;
-  seed: (userId: string, patch?: PlanAccessPatch<TPlan>) => PlanAccessRecord<TPlan>;
+  seed: (
+    userId: string,
+    patch?: PlanAccessPatch<TPlan>
+  ) => PlanAccessRecord<TPlan>;
   clear: () => void;
 }
 
@@ -466,6 +623,16 @@ export const createInMemoryPlanAccessStore = <
     syncedAt: row.syncedAt ? new Date(row.syncedAt) : null,
   });
 
+  const nextRevision = (
+    existing: PlanAccessRecord<TPlan | TFree>,
+    patch: PlanAccessPatch<TPlan | TFree>
+  ): number => {
+    const prev = existing.revision ?? 0;
+    return patch.revision !== undefined && patch.revision > prev
+      ? patch.revision
+      : prev + 1;
+  };
+
   const tx: PlanAccessTransaction<TPlan | TFree> = {
     findByUserId: async (userId) => {
       const existing = rows.get(userId);
@@ -476,12 +643,19 @@ export const createInMemoryPlanAccessStore = <
       if (!existing) {
         throw new Error(`PlanAccessRecord not found for user ${userId}`);
       }
-      rows.set(userId, clone({ ...existing, ...patch }));
+      rows.set(
+        userId,
+        clone({ ...existing, ...patch, revision: nextRevision(existing, patch) })
+      );
     },
     upsert: async (userId, patch) => {
       const existing =
-        rows.get(userId) ?? createEmptyPlanAccessRecord<TPlan, TFree>(userId, freePlan);
-      rows.set(userId, clone({ ...existing, ...patch }));
+        rows.get(userId) ??
+        createEmptyPlanAccessRecord<TPlan, TFree>(userId, freePlan);
+      rows.set(
+        userId,
+        clone({ ...existing, ...patch, revision: nextRevision(existing, patch) })
+      );
     },
   };
 

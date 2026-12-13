@@ -11,6 +11,8 @@ export interface BillingIntervalOption<TValue extends string = string> {
 }
 
 export interface CreateBillingIntervalOptionsInput {
+  includeMonthly?: boolean;
+  includeAnnual?: boolean;
   includeLifetime?: boolean;
   savingsPercent?: number;
   labels?: {
@@ -27,18 +29,27 @@ export interface CreateBillingIntervalOptionsInput {
 export const createBillingIntervalOptions = (
   input: CreateBillingIntervalOptionsInput = {}
 ): BillingIntervalOption<BillingIntervalChoice>[] => {
-  const { includeLifetime = false, savingsPercent = 0, labels } = input;
-  const options: BillingIntervalOption<BillingIntervalChoice>[] = [
-    {
+  const {
+    includeMonthly = true,
+    includeAnnual = true,
+    includeLifetime = false,
+    savingsPercent = 0,
+    labels,
+  } = input;
+  const options: BillingIntervalOption<BillingIntervalChoice>[] = [];
+  if (includeMonthly) {
+    options.push({
       label: labels?.monthly ?? "Monthly",
       value: SubscriptionInterval.Monthly,
-    },
-    {
+    });
+  }
+  if (includeAnnual) {
+    options.push({
       badge: savingsPercent > 0 ? `Save ${savingsPercent}%` : undefined,
       label: labels?.annual ?? "Annual",
       value: SubscriptionInterval.Annual,
-    },
-  ];
+    });
+  }
   if (includeLifetime) {
     options.push({
       label: labels?.lifetime ?? "Lifetime",
@@ -56,15 +67,21 @@ export interface BillingIntervalToggleClassNames {
   badge?: string;
 }
 
-export interface BillingIntervalToggleProps<TValue extends string = string> {
+interface BillingIntervalToggleBaseProps<TValue extends string> {
   value: TValue;
   onChange: (value: TValue) => void;
-  options?: readonly BillingIntervalOption<TValue>[];
   savingsPercent?: number;
   ariaLabel?: string;
   className?: string;
   classNames?: BillingIntervalToggleClassNames;
 }
+
+export type BillingIntervalToggleProps<
+  TValue extends string = BillingIntervalChoice,
+> = BillingIntervalToggleBaseProps<TValue> &
+  (SubscriptionInterval extends TValue
+    ? { options?: readonly BillingIntervalOption<TValue>[] }
+    : { options: readonly BillingIntervalOption<TValue>[] });
 
 export const BillingIntervalToggle = <
   TValue extends string = BillingIntervalChoice,

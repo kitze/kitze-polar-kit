@@ -17,6 +17,8 @@ export type SubscriptionInterval =
 
 export interface BasePlanDefinition {
   slug: string;
+  /** Optional plan family identifier used to pair monthly/annual variants for savings calculations. */
+  family?: string;
   name: string;
   description?: string;
   type: PlanType;
@@ -167,12 +169,51 @@ export const calculateMonthlyEquivalent = (
   return Math.round((annualAmount / 12) * factor) / factor;
 };
 
+const currencyDigitCache = new Map<string, number>();
+
+/**
+ * Determine the standard ISO 4217 minor-unit exponent (fractional digits)
+ * for a currency code (e.g. USD -> 2, JPY -> 0, KWD -> 3).
+ */
+export const getCurrencyMinorUnitDigits = (currency = "USD"): number => {
+  const normalized = currency.toUpperCase();
+  const cached = currencyDigitCache.get(normalized);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let digits = 2;
+  try {
+    const resolved = new Intl.NumberFormat("en-US", {
+      currency: normalized,
+      style: "currency",
+    }).resolvedOptions();
+    if (typeof resolved.maximumFractionDigits === "number") {
+      digits = resolved.maximumFractionDigits;
+    }
+  } catch {
+    digits = 2;
+  }
+  currencyDigitCache.set(normalized, digits);
+  return digits;
+};
+
+/**
+ * Convert an amount in currency-specific minor units (e.g. USD cents, JPY yen,
+ * KWD fils) to major units using the currency's ISO 4217 exponent.
+ */
+export const minorUnitsToMajor = (amount: number, currency = "USD"): number => {
+  const digits = getCurrencyMinorUnitDigits(currency);
+  return digits === 0 ? amount : amount / 10 ** digits;
+};
+
 export interface FormatPlanPriceOptions {
   currency?: string;
   locale?: string;
-  /** Set true when `amount` is in minor units (cents), e.g. `1900` -> "$19". */
+  /** Set true when `amount` is in minor currency units (e.g. USD cents, JPY yen, KWD fils). */
   fromCents?: boolean;
-  /** Omit `.00` for whole currency amounts (default: true). */
+  /** Alias for `fromCents` when working with non-cent currencies (e.g. JPY, KWD). */
+  fromMinorUnits?: boolean;
+  /** Omit `.00` / `.000` for whole currency amounts (default: true). */
   stripTrailingZeros?: boolean;
 }
 
@@ -187,15 +228,22 @@ export const formatPlanPrice = (
     currency = "USD",
     locale = "en-US",
     fromCents = false,
+    fromMinorUnits = false,
     stripTrailingZeros = true,
   } = options;
-  const majorAmount = fromCents ? amount / 100 : amount;
+  const normalizedCurrency = currency.toUpperCase();
+  const minorDigits = getCurrencyMinorUnitDigits(normalizedCurrency);
+  const majorAmount =
+    fromCents || fromMinorUnits
+      ? minorUnitsToMajor(amount, normalizedCurrency)
+      : amount;
   const isWhole = Number.isInteger(majorAmount);
+  const fractionDigits = stripTrailingZeros && isWhole ? 0 : minorDigits;
 
   return new Intl.NumberFormat(locale, {
-    currency: currency.toUpperCase(),
-    maximumFractionDigits: stripTrailingZeros && isWhole ? 0 : 2,
-    minimumFractionDigits: stripTrailingZeros && isWhole ? 0 : 2,
+    currency: normalizedCurrency,
+    maximumFractionDigits: fractionDigits,
+    minimumFractionDigits: fractionDigits,
     style: "currency",
   }).format(majorAmount);
 };

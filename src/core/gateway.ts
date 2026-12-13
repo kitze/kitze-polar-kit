@@ -13,19 +13,32 @@ export interface RecoverablePolarCheckout extends PlanCheckout {
   metadata: Readonly<Record<string, string | number | boolean | null | undefined>>;
 }
 
+export interface RecoverCheckoutOptions {
+  reservationId?: string;
+  signal?: AbortSignal;
+}
+
 /**
  * Everything billing plan sync reads from Polar.
  * Inject a fake implementation in unit tests or wrap `@polar-sh/sdk` via
  * `createPolarPlanGateway`.
  */
 export interface PolarPlanGateway {
-  activeSubscriptions: (userId: string) => Promise<PlanSubscription[]>;
+  activeSubscriptions: (
+    userId: string,
+    signal?: AbortSignal
+  ) => Promise<PlanSubscription[]>;
   /** Return `null` when Polar responds 404 for the subscription ID. */
-  subscription: (id: string) => Promise<PlanSubscription | null>;
-  checkout: (id: string) => Promise<PlanCheckout>;
+  subscription: (
+    id: string,
+    signal?: AbortSignal
+  ) => Promise<PlanSubscription | null>;
+  /** Return `null` when Polar responds 404 for the checkout ID. */
+  checkout: (id: string, signal?: AbortSignal) => Promise<PlanCheckout | null>;
   recoverCheckout: (
     userId: string,
-    since: Date
+    since: Date,
+    options?: RecoverCheckoutOptions
   ) => Promise<PlanCheckout | null>;
 }
 
@@ -159,11 +172,20 @@ export interface RecoverCheckoutMatch {
   userId: string;
   metadataKey: string;
   metadataValue: string;
+  /** Optional unique reservation ID stored in checkout metadata for exact correlation. */
+  reservationId?: string;
+  /** Metadata key holding the reservation ID (default: "reservationId"). */
+  reservationMetadataKey?: string;
 }
 
 export interface RecoverCustomerCheckoutOptions extends PolarExternalIdOptions {
   pageLimit?: number;
+  /** Tolerate client/provider clock skew when filtering by `startedAt` (default: 5 minutes). */
+  clockSkewMs?: number;
+  signal?: AbortSignal;
 }
+
+export const DEFAULT_CHECKOUT_CLOCK_SKEW_MS = 5 * 60_000;
 
 /**
  * Recover a Polar checkout created after `startedAt` when Polar accepted the
@@ -175,6 +197,16 @@ export const recoverCustomerCheckout = async (
   startedAt: Date,
   options: RecoverCustomerCheckoutOptions = {}
 ): Promise<RecoverablePolarCheckout | null> => {
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  const clockSkewMs = Math.max(
+    0,
+    options.clockSkewMs ?? DEFAULT_CHECKOUT_CLOCK_SKEW_MS
+  );
+  const cutoff = new Date(startedAt.getTime() - clockSkewMs);
+  const reservationKey = match.reservationMetadataKey ?? "reservationId";
+
   const pages = await client.checkouts.list({
     externalCustomerId: resolveExternalId(match.userId, options),
     limit: options.pageLimit ?? 100,
@@ -182,9 +214,18 @@ export const recoverCustomerCheckout = async (
   });
 
   for await (const page of pages) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     for (const checkout of page.result.items) {
-      if (checkout.createdAt < startedAt) {
+      if (checkout.createdAt < cutoff) {
         return null;
+      }
+      if (match.reservationId) {
+        if (checkout.metadata[reservationKey] === match.reservationId) {
+          return checkout;
+        }
+        continue;
       }
       if (checkout.metadata[match.metadataKey] === match.metadataValue) {
         return checkout;
@@ -199,6 +240,9 @@ export interface CreatePolarPlanGatewayOptions extends PolarExternalIdOptions {
   client: PolarSdkGatewayClient;
   /** Metadata key stored on checkouts to match the user during recovery (default: "userId"). */
   checkoutMetadataKey?: string;
+  /** Metadata key stored on checkouts to match a specific reservation (default: "reservationId"). */
+  reservationMetadataKey?: string;
+  clockSkewMs?: number;
   pageLimit?: number;
 }
 
@@ -211,30 +255,57 @@ export const createPolarPlanGateway = (
   const {
     client,
     checkoutMetadataKey = "userId",
+    reservationMetadataKey = "reservationId",
+    clockSkewMs,
     formatExternalId,
     namespace,
     pageLimit,
   } = options;
   const idOptions: PolarExternalIdOptions = { formatExternalId, namespace };
 
+  const throwIfAborted = (signal?: AbortSignal) => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+  };
+
   return {
-    activeSubscriptions: async (userId) => {
+    activeSubscriptions: async (userId, signal) => {
+      throwIfAborted(signal);
       const state = await getPolarCustomerState(client, userId, idOptions);
       return state?.activeSubscriptions ?? [];
     },
-    checkout: (id) => client.checkouts.get({ id }),
-    recoverCheckout: (userId, since) =>
+    checkout: async (id, signal) => {
+      throwIfAborted(signal);
+      try {
+        return await client.checkouts.get({ id });
+      } catch (error) {
+        if (isPolarNotFoundError(error)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    recoverCheckout: (userId, since, recoverOpts) =>
       recoverCustomerCheckout(
         client,
         {
           metadataKey: checkoutMetadataKey,
           metadataValue: userId,
+          reservationId: recoverOpts?.reservationId,
+          reservationMetadataKey,
           userId,
         },
         since,
-        { ...idOptions, pageLimit }
+        {
+          ...idOptions,
+          clockSkewMs,
+          pageLimit,
+          signal: recoverOpts?.signal,
+        }
       ),
-    subscription: async (id) => {
+    subscription: async (id, signal) => {
+      throwIfAborted(signal);
       try {
         return await client.subscriptions.get({ id });
       } catch (error) {

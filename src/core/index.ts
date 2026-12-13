@@ -4,7 +4,9 @@ export {
   calculateMonthlyEquivalent,
   formatIntervalLabel,
   formatPlanPrice,
+  getCurrencyMinorUnitDigits,
   getPlansForEnvironment,
+  minorUnitsToMajor,
   PlanType,
   resolvePlanActionUrl,
   resolvePlansForEnv,
@@ -55,6 +57,7 @@ export type {
 
 export {
   createPolarPlanGateway,
+  DEFAULT_CHECKOUT_CLOCK_SKEW_MS,
   formatPolarExternalId,
   getPolarCustomerState,
   isCheckoutRejectedError,
@@ -70,6 +73,7 @@ export type {
   PolarSdkGatewayClient,
   RecoverablePolarCheckout,
   RecoverCheckoutMatch,
+  RecoverCheckoutOptions,
   RecoverCustomerCheckoutOptions,
 } from "./gateway.js";
 
@@ -105,6 +109,7 @@ export type {
   RecordSyncFailureOptions,
   RefreshDuePlansOptions,
   RefreshDuePlansResult,
+  ReservePlanCheckoutContext,
   ReservePlanCheckoutOptions,
   ReservePlanCheckoutResult,
   SyncUserPlanDependencies,

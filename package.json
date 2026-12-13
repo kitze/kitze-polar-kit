@@ -1,6 +1,6 @@
 {
   "name": "@kitze/polar-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic Polar billing core & React pricing components: shared-org customer sync, entitlement & grace-period state machine, sandbox-safe purchase tracking, and PricingGrid/PlanCard/ActiveSubscriptionCard.",
   "license": "MIT",
   "author": "Kitze",

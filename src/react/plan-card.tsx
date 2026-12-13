@@ -87,7 +87,8 @@ export const PlanCard = ({
   checkIcon,
   extraCheckIcon,
 }: PlanCardProps) => {
-  const isActionDisabled = disabled || loading || isCurrentPlan;
+  const hasAction = Boolean(renderAction || actionUrl || onSelect);
+  const isActionDisabled = disabled || loading || isCurrentPlan || !hasAction;
   const resolvedLabel =
     ctaLabel ?? (isCurrentPlan ? "Current plan" : "Get started");
 

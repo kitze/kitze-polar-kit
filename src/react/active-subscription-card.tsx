@@ -60,8 +60,19 @@ export interface ActiveSubscriptionCardProps {
   classNames?: ActiveSubscriptionCardClassNames;
 }
 
-const toDate = (value: Date | string): Date =>
-  value instanceof Date ? value : new Date(value);
+const toValidDate = (value: Date | string): Date | null => {
+  const parsed = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+};
+
+const NON_RENEWING_STATUSES = new Set([
+  "canceled",
+  "ended",
+  "incomplete",
+  "incomplete_expired",
+  "revoked",
+  "unpaid",
+]);
 
 const defaultFormatDate = (date: Date, locale: string): string =>
   new Intl.DateTimeFormat(locale, {
@@ -101,12 +112,13 @@ export const ActiveSubscriptionCard = ({
     graceUntil,
   } = subscription;
 
-  const periodEndDate = toDate(currentPeriodEnd);
-  const graceEndDate = graceUntil ? toDate(graceUntil) : null;
+  const periodEndDate = toValidDate(currentPeriodEnd);
+  const graceEndDate = graceUntil ? toValidDate(graceUntil) : null;
   const referenceNow = now ?? new Date();
 
   const isInGracePeriod =
     !cancelAtPeriodEnd &&
+    periodEndDate !== null &&
     graceEndDate !== null &&
     periodEndDate <= referenceNow &&
     graceEndDate > referenceNow;
@@ -121,10 +133,14 @@ export const ActiveSubscriptionCard = ({
   const formatDisplayDate = (date: Date) =>
     formatDate ? formatDate(date) : defaultFormatDate(date, locale);
 
-  const formattedEndDate = formatDisplayDate(periodEndDate);
-  const formattedGraceDate = graceEndDate
-    ? formatDisplayDate(graceEndDate)
-    : null;
+  const formattedEndDate = periodEndDate
+    ? formatDisplayDate(periodEndDate)
+    : "Unknown date";
+  const formattedGraceDate =
+    isInGracePeriod && graceEndDate ? formatDisplayDate(graceEndDate) : null;
+
+  const isRenewing =
+    !cancelAtPeriodEnd && !NON_RENEWING_STATUSES.has(status);
 
   let badgeTone: "positive" | "warning" | "negative" = "negative";
   let badgeText = formatStatusLabel(status);
@@ -205,7 +221,7 @@ export const ActiveSubscriptionCard = ({
           <span>{formattedAmount}</span>
         </div>
 
-        {recurringInterval ? (
+        {recurringInterval && isRenewing ? (
           <div className={cn("flex items-center gap-2", classNames?.detailRow)}>
             <RepeatIcon className="h-4 w-4 shrink-0" />
             <span>Renews every {recurringInterval}</span>
